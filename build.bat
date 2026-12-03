@@ -31,6 +31,7 @@ python -m PyInstaller ^
     --noconsole ^
     --onefile ^
     --name "%EXE_NAME%" ^
+    --add-data "%~dp0config.ini;." ^
     --distpath "%DIST_DIR%" ^
     --workpath "%WORK_DIR%\EmailSearch" ^
     --specpath "%SPEC_DIR%" ^
@@ -54,6 +55,7 @@ python -m PyInstaller ^
     --noconsole ^
     --onefile ^
     --name "Settings" ^
+    --add-data "%~dp0config.ini;." ^
     --distpath "%DIST_DIR%" ^
     --workpath "%WORK_DIR%\Settings" ^
     --specpath "%SPEC_DIR%" ^
@@ -79,5 +81,6 @@ if errorlevel 1 (
 
 echo Created: %DIST_DIR%\%EXE_NAME%.exe
 echo Optional settings app: %DIST_DIR%\Settings.exe
-echo Settings are stored beside the executable in %DIST_DIR%\config.ini
+echo Database: beside EmailSearch.exe
+echo Settings and logs: %LOCALAPPDATA%\ShippingEmailSearch
 exit /b 0

@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import sys
+import shutil
 import tempfile
 import threading
 import zipfile
@@ -60,27 +61,130 @@ def get_app_dir() -> Path:
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
+def get_user_data_dir() -> Path:
+    local_app_data = os.getenv("LOCALAPPDATA")
+    base_dir = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+    return base_dir / "ShippingEmailSearch"
+
+def get_config_path() -> Path:
+    if not getattr(sys, "frozen", False):
+        return get_app_dir() / "config.ini"
+
+    user_config_path = get_user_data_dir() / "config.ini"
+    if not user_config_path.exists():
+        user_config_path.parent.mkdir(parents=True, exist_ok=True)
+        bundled_config_paths = (
+            get_app_dir() / "config.ini",
+            Path(getattr(sys, "_MEIPASS", get_app_dir())) / "config.ini",
+        )
+        for bundled_path in bundled_config_paths:
+            if bundled_path.exists():
+                shutil.copy2(bundled_path, user_config_path)
+                break
+    return user_config_path
+
+_DATABASE_MIGRATION_LOCK = threading.Lock()
+
+def _database_email_count(path: Path) -> int:
+    try:
+        connection = sqlite3.connect(str(path), timeout=5)
+        try:
+            row = connection.execute("SELECT COUNT(*) FROM Email_Delivery").fetchone()
+            return int(row[0]) if row else -1
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return -1
+
+def _migrate_legacy_database(app_dir: Path, database_path: Path) -> None:
+    with _DATABASE_MIGRATION_LOCK:
+        if database_path.exists():
+            return
+
+        roaming_dir = Path(os.getenv("APPDATA", Path.home())) / "ShippingEmailSearch"
+        local_data_dir = get_user_data_dir()
+        legacy_candidates = (
+            app_dir / database_path.name,
+            app_dir / "Shipping_Email_Search.db",
+            app_dir / "Email_Search.db",
+            local_data_dir / database_path.name,
+            local_data_dir / "Shipping_Email_Search.db",
+            local_data_dir / "Email_Search.db",
+            roaming_dir / database_path.name,
+            roaming_dir / "Shipping_Email_Search.db",
+            roaming_dir / "Email_Search.db",
+        )
+        candidates = {
+            candidate.resolve(): candidate
+            for candidate in legacy_candidates
+            if candidate.exists() and candidate.resolve() != database_path.resolve()
+        }
+        ranked_candidates = sorted(
+            (
+                (_database_email_count(candidate), candidate)
+                for candidate in candidates.values()
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        source = next(
+            (candidate for count, candidate in ranked_candidates if count >= 0),
+            None,
+        )
+        if source is None:
+            return
+
+        temporary_path = database_path.with_name(database_path.name + ".migrating")
+        logging.info("Migrating %d email(s) from %s to %s", _database_email_count(source), source, database_path)
+        try:
+            source_connection = sqlite3.connect(str(source), timeout=30)
+            destination_connection = sqlite3.connect(str(temporary_path), timeout=30)
+            try:
+                source_connection.backup(destination_connection)
+            finally:
+                destination_connection.close()
+                source_connection.close()
+            os.replace(temporary_path, database_path)
+        except (OSError, sqlite3.Error):
+            logging.exception("Could not migrate the existing email database from %s", source)
+            temporary_path.unlink(missing_ok=True)
+
 def get_database_path() -> Path:
     app_dir = get_app_dir()
-    db_path = app_dir / config.get('Database', 'path', fallback='Email_Search.db')
+    configured_path = Path(os.path.expandvars(
+        config.get('Database', 'path', fallback='Email_Search.db').strip()
+    ))
+    if getattr(sys, 'frozen', False):
+        db_path = app_dir / configured_path.name
+    elif configured_path.is_absolute():
+        db_path = configured_path
+    else:
+        db_path = app_dir / configured_path
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         test_file = db_path.parent / ".write_test"
         test_file.touch()
         test_file.unlink()
         return db_path
-    except (OSError, PermissionError):
-        fallback_dir = Path(os.getenv('APPDATA', Path.home())) / "ShippingEmailSearch"
+    except (OSError, PermissionError) as error:
+        if getattr(sys, 'frozen', False):
+            raise PermissionError(
+                f"The app cannot write its database beside the executable: {db_path.parent}. "
+                "Move the app to a writable folder or grant write permission."
+            ) from error
+        fallback_dir = get_user_data_dir()
         fallback_dir.mkdir(parents=True, exist_ok=True)
-        print(f"[INFO] Configured database directory is not writable; using fallback: {fallback_dir}")
-        return fallback_dir / "Email_Search.db"
+        fallback_path = fallback_dir / db_path.name
+        print(f"[INFO] Configured database directory is not writable; using local fallback: {fallback_dir}")
+        return fallback_path
 
 
 # ──────────────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ──────────────────────────────────────────────────────────────────────
 APP_DIR = get_app_dir()
-CONFIG_PATH = APP_DIR / "config.ini"
+CONFIG_PATH = get_config_path()
+APP_VERSION = "0.0.1"
 
 DEFAULT_CONFIG = """
 [ScanSettings]
@@ -91,7 +195,7 @@ skip_attachment_extraction = false
 max_worker_threads = 4
 
 [Database]
-path = Email_Search.db
+path = %LOCALAPPDATA%/ShippingEmailSearch/Shipping_Email_Search.db
 
 [FolderSelection]
 mode = all
@@ -138,7 +242,11 @@ MAX_EMAILS_PER_SYNC = config.getint('ScanSettings', 'max_emails_per_sync', fallb
 SKIP_FOLDERS = {f.strip().lower() for f in config.get('ScanSettings', 'skip_folders', fallback='').split(',') if f.strip()}
 SKIP_ATTACHMENT_EXTRACTION = False
 MAX_WORKER_THREADS = config.getint('ScanSettings', 'max_worker_threads', fallback=4)
-LOG_PATH = get_app_dir() / "email_search.log"
+LOG_PATH = (
+    get_user_data_dir() / "email_search.log"
+    if getattr(sys, "frozen", False)
+    else get_app_dir() / "email_search.log"
+)
 LOG_LEVEL = getattr(logging, config.get('Logging', 'level', fallback='INFO').upper(), logging.INFO)
 
 
@@ -423,6 +531,7 @@ def extract_attachment_text(
 def connect_database(path: Path | None = None) -> sqlite3.Connection:
     if path is None:
         path = get_database_path()
+        _migrate_legacy_database(get_app_dir(), path)
     path.parent.mkdir(parents=True, exist_ok=True)
     
     connection = sqlite3.connect(str(path), timeout=30)
@@ -1055,7 +1164,9 @@ class OutlookSyncWorker(QThread):
         all_errors: list[str] = []
         
         try:
+            self.progress.emit("Preparing local email database...")
             connection = connect_database()
+            self.progress.emit("Local email database ready. Connecting to Outlook...")
             outlook = win32com.client.Dispatch("Outlook.Application")
             namespace = outlook.GetNamespace("MAPI")
             
@@ -1351,6 +1462,7 @@ class InboxFilterDialog(QDialog):
 class EmailSearchWorker(QThread):
     results_ready = Signal(list, int, int, list, str)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(
         self,
@@ -1372,11 +1484,27 @@ class EmailSearchWorker(QThread):
         self.inbox_store_ids = inbox_store_ids or []
         self.page = page
         self.page_size = page_size
+        self._cancel_requested = threading.Event()
+        self._connection: sqlite3.Connection | None = None
+
+    def cancel(self) -> None:
+        self._cancel_requested.set()
+        connection = self._connection
+        if connection is not None:
+            try:
+                connection.interrupt()
+            except sqlite3.Error:
+                pass
 
     def run(self) -> None:
         try:
             connection = connect_database()
+            self._connection = connection
             try:
+                if self._cancel_requested.is_set():
+                    self.cancelled.emit()
+                    return
+
                 has_fts = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Email_Search'"
                 ).fetchone() is not None
@@ -1402,8 +1530,8 @@ class EmailSearchWorker(QThread):
                         ]
                         if has_fts and len(term) >= 3:
                             conditions.append(
-                                "(EXISTS (SELECT 1 FROM Email_Search s "
-                                "WHERE s.Email_ID = CAST(e.Email_ID AS TEXT) AND Email_Search MATCH ?) "
+                                "(e.Email_ID IN (SELECT CAST(s.Email_ID AS INTEGER) "
+                                "FROM Email_Search s WHERE Email_Search MATCH ?) "
                                 f"OR ({recipient_match}))"
                             )
                             parameters.append(term)
@@ -1493,13 +1621,21 @@ class EmailSearchWorker(QThread):
                     email_id = int(result["Email_ID"])
                     result["Legibility"] = legibility_by_email_id.get(email_id, "Unknown")
 
+                if self._cancel_requested.is_set():
+                    self.cancelled.emit()
+                    return
+
                 logging.info("Search returned %d results", len(results))
                 self.results_ready.emit(
                     results, total_count, self.page, highlight_terms, email_filter_term
                 )
             finally:
+                self._connection = None
                 connection.close()
         except Exception as error:
+            if self._cancel_requested.is_set():
+                self.cancelled.emit()
+                return
             logging.exception("Search failed")
             self.failed.emit(str(error))
 
@@ -1806,7 +1942,7 @@ class EmailSearchWindow(QMainWindow):
     def __init__(self, qt_handler: QtLogHandler) -> None:
         super().__init__()
         self.qt_handler = qt_handler
-        self.setWindowTitle("Shipping Email Search")
+        self.setWindowTitle(f"Shipping Email Search - Version {APP_VERSION}")
         self.resize(1400, 900)
         self.records: dict[int, dict[str, Any]] = {}
         self.all_results: list[dict[str, Any]] = []
@@ -1823,6 +1959,7 @@ class EmailSearchWindow(QMainWindow):
         self.search_progress: QProgressDialog | None = None
         self._search_in_progress = False
         self._sync_in_progress = False
+        self._database_ready = False
         self._stop_requested = False
         self._sync_finalizing = False
         self._active_full_scan = False
@@ -1881,7 +2018,7 @@ class EmailSearchWindow(QMainWindow):
 
         # Title bar
         title_bar = QHBoxLayout()
-        title = QLabel("Shipping Email Search")
+        title = QLabel(f"Shipping Email Search - Version {APP_VERSION}")
         title.setStyleSheet("font-size: 14pt; font-weight: bold;")
         title_bar.addWidget(title)
         title_bar.addStretch(1)
@@ -2071,6 +2208,7 @@ class EmailSearchWindow(QMainWindow):
         self.status_label.setStyleSheet("color: #666; font-size: 8pt; padding: 4px;")
         layout.addWidget(self.status_label)
 
+        self._update_action_buttons()
         QTimer.singleShot(100, self._initialize_and_refresh)
 
     def resizeEvent(self, event: Any) -> None:
@@ -2203,13 +2341,10 @@ class EmailSearchWindow(QMainWindow):
 
     def _initialize_and_refresh(self) -> None:
         try:
-            connection = connect_database()
             db_path = get_database_path()
-            email_count = connection.execute("SELECT COUNT(*) FROM Email_Delivery").fetchone()[0]
-            connection.close()
-            logging.info("Database connection verified at: %s", db_path)
+            logging.info("Database path selected: %s", db_path)
             self.status_label.setText(
-                f"Database ready: {db_path.name} | {email_count:,} emails. Connecting to Outlook..."
+                f"Database: {db_path.name} | Preparing database and connecting to Outlook..."
             )
             self._sync_outlook()
         except Exception as error:
@@ -2257,14 +2392,14 @@ class EmailSearchWindow(QMainWindow):
             len(self._inbox_store_ids), self._page_index + 1,
         )
 
-        self.search_progress = QProgressDialog("Searching the email database...", "", 0, 0, self)
-        self.search_progress.setWindowTitle("Searching")
-        self.search_progress.setWindowModality(Qt.WindowModality.NonModal)
-        self.search_progress.setCancelButton(None)
-        self.search_progress.setMinimumDuration(0)
-        self.search_progress.setAutoClose(False)
-        self.search_progress.setAutoReset(False)
-        self.search_progress.show()
+        progress = QProgressDialog("Searching the email database...", "Cancel", 0, 0, self)
+        self.search_progress = progress
+        progress.setWindowTitle("Searching")
+        progress.setWindowModality(Qt.WindowModality.NonModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.show()
 
         worker = EmailSearchWorker(
             query,
@@ -2279,6 +2414,8 @@ class EmailSearchWindow(QMainWindow):
         self.search_worker = worker
         worker.results_ready.connect(self._show_results)
         worker.failed.connect(self._search_failed)
+        worker.cancelled.connect(self._search_cancelled)
+        progress.canceled.connect(worker.cancel)
         worker.start()
 
     def _show_results(
@@ -2487,6 +2624,17 @@ class EmailSearchWindow(QMainWindow):
         self.status_label.setText("Search failed.")
         QMessageBox.critical(self, "Search failed", error)
 
+    def _search_cancelled(self) -> None:
+        if self.search_progress is not None:
+            self.search_progress.close()
+            self.search_progress = None
+        self._search_in_progress = False
+        self._search_pending = False
+        self._search_after_sync = False
+        self.search_worker = None
+        self._update_action_buttons()
+        self.status_label.setText("Search cancelled.")
+
     def _sync_outlook(self, full_scan: bool = False) -> None:
         if self._sync_in_progress:
             return
@@ -2506,8 +2654,9 @@ class EmailSearchWindow(QMainWindow):
         worker.start()
 
     def _update_action_buttons(self) -> None:
-        self.search_button.setEnabled(not self._search_in_progress)
-        self.show_all_button.setEnabled(not self._search_in_progress)
+        can_search = self._database_ready and not self._search_in_progress
+        self.search_button.setEnabled(can_search)
+        self.show_all_button.setEnabled(can_search)
         self.refresh_button.setEnabled(
             not self._sync_in_progress and not self._search_in_progress
         )
@@ -2522,6 +2671,12 @@ class EmailSearchWindow(QMainWindow):
 
     def _sync_progress(self, message: str) -> None:
         self.status_label.setText(message)
+        if message == "Preparing local email database...":
+            self._database_ready = False
+            self._update_action_buttons()
+        elif message.startswith("Local email database ready."):
+            self._database_ready = True
+            self._update_action_buttons()
         if message == "Optimizing search index...":
             self._sync_finalizing = True
             self._update_action_buttons()

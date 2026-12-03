@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import configparser
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -30,7 +32,32 @@ def get_app_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-CONFIG_PATH = get_app_dir() / "config.ini"
+def get_user_data_dir() -> Path:
+    local_app_data = os.getenv("LOCALAPPDATA")
+    base_dir = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+    return base_dir / "ShippingEmailSearch"
+
+
+def get_config_path() -> Path:
+    if not getattr(sys, "frozen", False):
+        return get_app_dir() / "config.ini"
+
+    user_config_path = get_user_data_dir() / "config.ini"
+    if not user_config_path.exists():
+        user_config_path.parent.mkdir(parents=True, exist_ok=True)
+        bundled_config_paths = (
+            get_app_dir() / "config.ini",
+            Path(getattr(sys, "_MEIPASS", get_app_dir())) / "config.ini",
+        )
+        for bundled_path in bundled_config_paths:
+            if bundled_path.exists():
+                shutil.copy2(bundled_path, user_config_path)
+                break
+    return user_config_path
+
+
+CONFIG_PATH = get_config_path()
+APP_VERSION = "0.0.1"
 DEFAULT_CONFIG = """
 [ScanSettings]
 max_days_back = 0
@@ -40,7 +67,7 @@ skip_attachment_extraction = false
 max_worker_threads = 4
 
 [Database]
-path = Shipping_Email_Search.db
+path = %LOCALAPPDATA%/ShippingEmailSearch/Shipping_Email_Search.db
 
 [FolderSelection]
 mode = all
@@ -75,7 +102,7 @@ def save_config(config: configparser.ConfigParser) -> None:
 class SettingsWindow(QDialog):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Shipping Email Search Settings")
+        self.setWindowTitle(f"Shipping Email Search Settings - Version {APP_VERSION}")
         self.resize(760, 720)
         self.config = load_config()
         self.skipped_folder_names = {
