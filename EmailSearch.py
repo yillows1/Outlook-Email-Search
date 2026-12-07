@@ -84,6 +84,8 @@ def get_config_path() -> Path:
     return user_config_path
 
 _DATABASE_MIGRATION_LOCK = threading.Lock()
+_database_path_cache: Path | None = None
+_database_init_lock = threading.Lock()
 
 def _database_email_count(path: Path) -> int:
     try:
@@ -96,60 +98,68 @@ def _database_email_count(path: Path) -> int:
     except sqlite3.Error:
         return -1
 
+# def _migrate_legacy_database(app_dir: Path, database_path: Path) -> None:
+#     with _DATABASE_MIGRATION_LOCK:
+#         if database_path.exists():
+#             return
+
+#         roaming_dir = Path(os.getenv("APPDATA", Path.home())) / "ShippingEmailSearch"
+#         local_data_dir = get_user_data_dir()
+#         legacy_candidates = (
+#             app_dir / database_path.name,
+#             app_dir / "Shipping_Email_Search.db",
+#             app_dir / "Email_Search.db",
+#             local_data_dir / database_path.name,
+#             local_data_dir / "Shipping_Email_Search.db",
+#             local_data_dir / "Email_Search.db",
+#             roaming_dir / database_path.name,
+#             roaming_dir / "Shipping_Email_Search.db",
+#             roaming_dir / "Email_Search.db",
+#         )
+#         candidates = {
+#             candidate.resolve(): candidate
+#             for candidate in legacy_candidates
+#             if candidate.exists() and candidate.resolve() != database_path.resolve()
+#         }
+#         ranked_candidates = sorted(
+#             (
+#                 (_database_email_count(candidate), candidate)
+#                 for candidate in candidates.values()
+#             ),
+#             key=lambda item: item[0],
+#             reverse=True,
+#         )
+#         source = next(
+#             (candidate for count, candidate in ranked_candidates if count >= 0),
+#             None,
+#         )
+#         if source is None:
+#             return
+
+#         temporary_path = database_path.with_name(database_path.name + ".migrating")
+#         logging.info("Migrating %d email(s) from %s to %s", _database_email_count(source), source, database_path)
+#         try:
+#             source_connection = sqlite3.connect(str(source), timeout=30)
+#             destination_connection = sqlite3.connect(str(temporary_path), timeout=30)
+#             try:
+#                 source_connection.backup(destination_connection)
+#             finally:
+#                 destination_connection.close()
+#                 source_connection.close()
+#             os.replace(temporary_path, database_path)
+#         except (OSError, sqlite3.Error):
+#             logging.exception("Could not migrate the existing email database from %s", source)
+#             temporary_path.unlink(missing_ok=True)
 def _migrate_legacy_database(app_dir: Path, database_path: Path) -> None:
-    with _DATABASE_MIGRATION_LOCK:
-        if database_path.exists():
-            return
-
-        roaming_dir = Path(os.getenv("APPDATA", Path.home())) / "ShippingEmailSearch"
-        local_data_dir = get_user_data_dir()
-        legacy_candidates = (
-            app_dir / database_path.name,
-            app_dir / "Shipping_Email_Search.db",
-            app_dir / "Email_Search.db",
-            local_data_dir / database_path.name,
-            local_data_dir / "Shipping_Email_Search.db",
-            local_data_dir / "Email_Search.db",
-            roaming_dir / database_path.name,
-            roaming_dir / "Shipping_Email_Search.db",
-            roaming_dir / "Email_Search.db",
-        )
-        candidates = {
-            candidate.resolve(): candidate
-            for candidate in legacy_candidates
-            if candidate.exists() and candidate.resolve() != database_path.resolve()
-        }
-        ranked_candidates = sorted(
-            (
-                (_database_email_count(candidate), candidate)
-                for candidate in candidates.values()
-            ),
-            key=lambda item: item[0],
-            reverse=True,
-        )
-        source = next(
-            (candidate for count, candidate in ranked_candidates if count >= 0),
-            None,
-        )
-        if source is None:
-            return
-
-        temporary_path = database_path.with_name(database_path.name + ".migrating")
-        logging.info("Migrating %d email(s) from %s to %s", _database_email_count(source), source, database_path)
-        try:
-            source_connection = sqlite3.connect(str(source), timeout=30)
-            destination_connection = sqlite3.connect(str(temporary_path), timeout=30)
-            try:
-                source_connection.backup(destination_connection)
-            finally:
-                destination_connection.close()
-                source_connection.close()
-            os.replace(temporary_path, database_path)
-        except (OSError, sqlite3.Error):
-            logging.exception("Could not migrate the existing email database from %s", source)
-            temporary_path.unlink(missing_ok=True)
+    # Disabled: do not import old emails from another folder.
+    # If no database exists here, SQLite creates a fresh empty one below.
+    return
 
 def get_database_path() -> Path:
+    global _database_path_cache
+    if _database_path_cache is not None:
+        return _database_path_cache
+
     app_dir = get_app_dir()
     configured_path = Path(os.path.expandvars(
         config.get('Database', 'path', fallback='Email_Search.db').strip()
@@ -165,6 +175,7 @@ def get_database_path() -> Path:
         test_file = db_path.parent / ".write_test"
         test_file.touch()
         test_file.unlink()
+        _database_path_cache = db_path
         return db_path
     except (OSError, PermissionError) as error:
         if getattr(sys, 'frozen', False):
@@ -176,6 +187,7 @@ def get_database_path() -> Path:
         fallback_dir.mkdir(parents=True, exist_ok=True)
         fallback_path = fallback_dir / db_path.name
         print(f"[INFO] Configured database directory is not writable; using local fallback: {fallback_dir}")
+        _database_path_cache = fallback_path
         return fallback_path
 
 
@@ -184,7 +196,7 @@ def get_database_path() -> Path:
 # ──────────────────────────────────────────────────────────────────────
 APP_DIR = get_app_dir()
 CONFIG_PATH = get_config_path()
-APP_VERSION = "0.0.1"
+APP_VERSION = "0.3"
 
 DEFAULT_CONFIG = """
 [ScanSettings]
@@ -270,6 +282,11 @@ def reload_runtime_config() -> None:
 
 MAIL_ITEM_CLASS = 43
 OL_MAIL_ITEM = 0
+# Serialize SQLite writes across Outlook worker threads.
+# Without this, multiple ThreadPoolExecutor workers INSERT/COMMIT to the
+# same .db file at the same time and SQLite raises "database is locked".
+_DB_WRITE_LOCK = threading.Lock()
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS Email_Delivery (
@@ -531,34 +548,35 @@ def extract_attachment_text(
 def connect_database(path: Path | None = None) -> sqlite3.Connection:
     if path is None:
         path = get_database_path()
-        _migrate_legacy_database(get_app_dir(), path)
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    
-    connection = sqlite3.connect(str(path), timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 30000")
-    connection.execute("PRAGMA journal_mode = WAL")
-    connection.execute("PRAGMA synchronous = NORMAL")
-    connection.execute("PRAGMA cache_size = -32768")      # 32MB cache
-    connection.execute("PRAGMA temp_store = MEMORY")
-    connection.execute("PRAGMA mmap_size = 268435456")   # 256MB mmap
-    connection.execute("PRAGMA page_size = 4096")
-    connection.executescript(SCHEMA)
-    try:
-        connection.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS Email_Search "
-            "USING fts5(Email_ID UNINDEXED, Search_Text, tokenize='trigram')"
-        )
-        connection.commit()
-    except sqlite3.OperationalError:
-        pass
-    
-    if path.exists():
-        logging.info("Database ready at: %s", path)
-    else:
-        logging.error("Database file NOT created at: %s", path)
-    
+
+    with _database_init_lock:
+        connection = sqlite3.connect(str(path), timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = NORMAL")
+        connection.execute("PRAGMA cache_size = -32768")
+        connection.execute("PRAGMA temp_store = MEMORY")
+        connection.execute("PRAGMA mmap_size = 268435456")
+        connection.execute("PRAGMA page_size = 4096")
+        connection.executescript(SCHEMA)
+        try:
+            connection.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS Email_Search "
+                "USING fts5(Email_ID UNINDEXED, Search_Text, tokenize='trigram')"
+            )
+            connection.commit()
+        except sqlite3.OperationalError:
+            pass
+
+        if path.exists():
+            logging.info("Database ready at: %s", path)
+        else:
+            logging.error("Database file NOT created at: %s", path)
+
     return connection
 
 
@@ -966,156 +984,155 @@ def process_folder_task(args: tuple) -> tuple[str, int, int, list[str]]:
                 break
             
             try:
-                message = items.Item(i)
-                messages_examined += 1
-                if getattr(message, "Class", None) != MAIL_ITEM_CLASS:
-                    continue
-                
-                entry_id = str(getattr(message, "EntryID", "") or "")
-                if not entry_id:
-                    continue
-                
-                # Check if already exists
-                existing = cur.execute(
-                    "SELECT Email_ID FROM Email_Delivery WHERE Entry_ID = ? AND Store_ID = ?",
-                    (entry_id, store_id)
-                ).fetchone()
-                
-                # Also check cutoff date
-                msg_received = _format_date(getattr(message, "ReceivedTime", ""))
-                if msg_received and sync_from_date and msg_received < sync_from_date:
-                    continue
-                
-                if existing and not full_scan:
-                    continue
+                with _DB_WRITE_LOCK:
+                    message = items.Item(i)
+                    messages_examined += 1
+                    if getattr(message, "Class", None) != MAIL_ITEM_CLASS:
+                        continue
 
-                if existing:
-                    email_id = existing[0]
-                    is_new = False
+                    entry_id = str(getattr(message, "EntryID", "") or "")
+                    if not entry_id:
+                        continue
+
+                    # Check if already exists
+                    existing = cur.execute(
+                        "SELECT Email_ID FROM Email_Delivery WHERE Entry_ID = ? AND Store_ID = ?",
+                        (entry_id, store_id)
+                    ).fetchone()
+
+                    # Also check cutoff date
+                    msg_received = _format_date(getattr(message, "ReceivedTime", ""))
+                    if msg_received and sync_from_date and msg_received < sync_from_date:
+                        continue
+
+                    if existing and not full_scan:
+                        continue
+
+                    if existing:
+                        email_id = existing[0]
+                        is_new = False
+
+                        try:
+                            outlook_attachment_count = message.Attachments.Count
+                        except Exception:
+                            outlook_attachment_count = -1
+
+                        database_attachment_count = cur.execute(
+                            "SELECT COUNT(*) FROM Email_Attachment WHERE Email_ID = ?",
+                            (email_id,),
+                        ).fetchone()[0]
+                        skipped_attachment_count = cur.execute(
+                            "SELECT COUNT(*) FROM Email_Attachment WHERE Email_ID = ? AND Legibility = 'Skipped'",
+                            (email_id,),
+                        ).fetchone()[0]
+
+                        if (
+                            outlook_attachment_count >= 0
+                            and outlook_attachment_count == database_attachment_count
+                            and skipped_attachment_count == 0
+                        ):
+                            continue
+                    else:
+                        email_id = None
+                        is_new = True
+
+                    # Extract email data
+                    subject = str(getattr(message, "Subject", "") or "")
+                    sender = str(getattr(message, "SenderName", "") or "")
+                    sender_email = str(getattr(message, "SenderEmailAddress", "") or "")
+                    body = str(getattr(message, "Body", "") or "")
+                    html_body = str(getattr(message, "HTMLBody", "") or "")
+                    received = _format_date(getattr(message, "ReceivedTime", ""))
+                    sent = _format_date(getattr(message, "SentOn", ""))
+                    to_recipients = _recipient_list(getattr(message, "Recipients", []))
+                    cc_recipients = str(getattr(message, "CC", "") or "")
+
+                    notes: list[str] = []
+                    attachment_records: list[tuple] = []
+                    searchable_parts = [
+                        subject, sender, sender_email, to_recipients, cc_recipients,
+                        body, _strip_html(html_body), account_email,
+                    ]
 
                     try:
-                        outlook_attachment_count = message.Attachments.Count
-                    except Exception:
-                        outlook_attachment_count = -1
+                        attachments = message.Attachments
+                        for index in range(1, attachments.Count + 1):
+                            attachment = attachments.Item(index)
+                            filename = str(getattr(attachment, "FileName", "attachment"))
+                            content_type = mimetypes.guess_type(filename)[0] or ""
+                            data, extracted, note, readable, legibility = _prepare_attachment(
+                                attachment, filename, skip_attachments, received, sent
+                            )
+                            searchable_parts.extend((filename, extracted))
+                            if not readable:
+                                notes.append(f"[Unreadable attachment] {note}")
 
-                    database_attachment_count = cur.execute(
-                        "SELECT COUNT(*) FROM Email_Attachment WHERE Email_ID = ?",
-                        (email_id,),
-                    ).fetchone()[0]
-                    skipped_attachment_count = cur.execute(
-                        "SELECT COUNT(*) FROM Email_Attachment WHERE Email_ID = ? AND Legibility = 'Skipped'",
-                        (email_id,),
-                    ).fetchone()[0]
+                            if note and readable:
+                                notes.append(note)
+                            attachment_records.append((filename, content_type, data, extracted, note, readable, legibility))
+                    except Exception as e:
+                        notes.append(f"Could not list attachments: {e}")
+                        logging.exception("Error listing attachments in folder %s", folder_path)
 
-                    # Unchanged messages are common in incremental scans. Skip all
-                    # field and attachment writes unless the attachment set changed
-                    # or attachment extraction was previously skipped.
-                    if (
-                        outlook_attachment_count >= 0
-                        and outlook_attachment_count == database_attachment_count
-                        and skipped_attachment_count == 0
-                    ):
-                        continue
-                else:
-                    email_id = None
-                    is_new = True
-                
-                # Extract email data
-                subject = str(getattr(message, "Subject", "") or "")
-                sender = str(getattr(message, "SenderName", "") or "")
-                sender_email = str(getattr(message, "SenderEmailAddress", "") or "")
-                body = str(getattr(message, "Body", "") or "")
-                html_body = str(getattr(message, "HTMLBody", "") or "")
-                received = _format_date(getattr(message, "ReceivedTime", ""))
-                sent = _format_date(getattr(message, "SentOn", ""))
-                to_recipients = _recipient_list(getattr(message, "Recipients", []))
-                cc_recipients = str(getattr(message, "CC", "") or "")
-                
-                notes: list[str] = []
-                attachment_records: list[tuple] = []
-                searchable_parts = [
-                    subject, sender, sender_email, to_recipients, cc_recipients,
-                    body, _strip_html(html_body), account_email,
-                ]
-                
-                try:
-                    attachments = message.Attachments
-                    for index in range(1, attachments.Count + 1):
-                        attachment = attachments.Item(index)
-                        filename = str(getattr(attachment, "FileName", "attachment"))
-                        content_type = mimetypes.guess_type(filename)[0] or ""
-                        data, extracted, note, readable, legibility = _prepare_attachment(
-                            attachment, filename, skip_attachments, received, sent
+                    search_text = normalize_search_text("\n".join(searchable_parts))
+                    extra_notes = "\n".join(notes)
+
+                    if is_new:
+                        cur.execute(
+                            """INSERT INTO Email_Delivery
+                               (Entry_ID, Store_ID, Account_Email, Folder, Subject, Sender, Sender_Email,
+                                To_Recipients, Cc_Recipients, Received_Date, Sent_Date,
+                                Body, HTML_Body, Extra_Notes, Search_Text)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (entry_id, store_id, account_email, folder_path, subject, sender, sender_email,
+                             to_recipients, cc_recipients, received, sent, body, html_body, extra_notes, search_text)
                         )
-                        searchable_parts.extend((filename, extracted))
-                        if not readable:
-                            notes.append(f"[Unreadable attachment] {note}")
-                        
-                        if note and readable:
-                            notes.append(note)
-                        attachment_records.append((filename, content_type, data, extracted, note, readable, legibility))
-                except Exception as e:
-                    notes.append(f"Could not list attachments: {e}")
-                    logging.exception("Error listing attachments in folder %s", folder_path)
-                
-                search_text = normalize_search_text("\n".join(searchable_parts))
-                extra_notes = "\n".join(notes)
-                
-                if is_new:
-                    cur.execute(
-                        """INSERT INTO Email_Delivery
-                           (Entry_ID, Store_ID, Account_Email, Folder, Subject, Sender, Sender_Email,
-                            To_Recipients, Cc_Recipients, Received_Date, Sent_Date,
-                            Body, HTML_Body, Extra_Notes, Search_Text)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (entry_id, store_id, account_email, folder_path, subject, sender, sender_email,
-                         to_recipients, cc_recipients, received, sent, body, html_body, extra_notes, search_text)
-                    )
-                    email_id = cur.lastrowid
-                    new_count += 1
-                else:
-                    cur.execute(
-                        """UPDATE Email_Delivery SET
-                            Account_Email = ?, Folder = ?, Subject = ?, Sender = ?, Sender_Email = ?,
-                            To_Recipients = ?, Cc_Recipients = ?, Received_Date = ?, Sent_Date = ?,
-                            Body = ?, HTML_Body = ?, Extra_Notes = ?, Search_Text = ?
-                           WHERE Email_ID = ?""",
-                        (account_email, folder_path, subject, sender, sender_email,
-                         to_recipients, cc_recipients, received, sent, body, html_body, extra_notes, search_text,
-                         email_id)
-                    )
-                    updated_count += 1
-                
-                # Attachments
-                cur.execute("DELETE FROM Email_Attachment WHERE Email_ID = ?", (email_id,))
-                for filename, content_type, data, extracted, note, readable, legibility in attachment_records:
-                    cur.execute(
-                        """INSERT INTO Email_Attachment
-                           (Email_ID, Filename, Content_Type, Attachment_Data,
-                            Extracted_Text, Extra_Notes, Readable, Legibility)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (email_id, filename, content_type, data, extracted, note, readable, legibility)
-                    )
-                
-                # FTS
-                try:
-                    cur.execute(
-                        "INSERT OR REPLACE INTO Email_Search(Email_ID, Search_Text) VALUES (?, ?)",
-                        (str(email_id), search_text),
-                    )
-                except sqlite3.OperationalError:
-                    pass
-                
-                # Commit in batches
-                if messages_examined % batch_size == 0:
-                    connection.commit()
-                    
+                        email_id = cur.lastrowid
+                        new_count += 1
+                    else:
+                        cur.execute(
+                            """UPDATE Email_Delivery SET
+                                Account_Email = ?, Folder = ?, Subject = ?, Sender = ?, Sender_Email = ?,
+                                To_Recipients = ?, Cc_Recipients = ?, Received_Date = ?, Sent_Date = ?,
+                                Body = ?, HTML_Body = ?, Extra_Notes = ?, Search_Text = ?
+                               WHERE Email_ID = ?""",
+                            (account_email, folder_path, subject, sender, sender_email,
+                             to_recipients, cc_recipients, received, sent, body, html_body, extra_notes, search_text,
+                             email_id)
+                        )
+                        updated_count += 1
+
+                    # Attachments
+                    cur.execute("DELETE FROM Email_Attachment WHERE Email_ID = ?", (email_id,))
+                    for filename, content_type, data, extracted, note, readable, legibility in attachment_records:
+                        cur.execute(
+                            """INSERT INTO Email_Attachment
+                               (Email_ID, Filename, Content_Type, Attachment_Data,
+                                Extracted_Text, Extra_Notes, Readable, Legibility)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (email_id, filename, content_type, data, extracted, note, readable, legibility)
+                        )
+
+                    # FTS
+                    try:
+                        cur.execute(
+                            "INSERT OR REPLACE INTO Email_Search(Email_ID, Search_Text) VALUES (?, ?)",
+                            (str(email_id), search_text),
+                        )
+                    except sqlite3.OperationalError:
+                        pass
+
+                    # Commit in batches
+                    if messages_examined % batch_size == 0:
+                        connection.commit()
+
             except Exception as e:
                 errors.append(f"Error processing message {i} in {folder_path}: {e}")
                 logging.exception("Error processing message in %s", folder_path)
                 continue
         
-        connection.commit()
+        with _DB_WRITE_LOCK:
+            connection.commit()
         logging.info(
             "Folder '%s' complete: %d messages examined, %d added, %d repaired",
             folder_path,
@@ -1123,12 +1140,12 @@ def process_folder_task(args: tuple) -> tuple[str, int, int, list[str]]:
             new_count,
             updated_count,
         )
-        
     except Exception as e:
         errors.append(f"Fatal error in folder {folder_path}: {e}")
         logging.exception("Fatal error processing folder %s", folder_path)
         if connection:
-            connection.rollback()
+            with _DB_WRITE_LOCK:
+                connection.rollback()
     finally:
         if connection:
             connection.close()
@@ -1150,6 +1167,7 @@ class OutlookSyncWorker(QThread):
         self.full_scan = full_scan
         self.stop_event = threading.Event()
         self.finalizing_event = threading.Event()
+        self._is_initial_sync = False
 
     def request_stop(self) -> None:
         if not self.finalizing_event.is_set():
@@ -1166,6 +1184,14 @@ class OutlookSyncWorker(QThread):
         try:
             self.progress.emit("Preparing local email database...")
             connection = connect_database()
+            # Remember if this is the very first sync (empty database) so we can
+            # honor max_days_back on boot instead of starting from today.
+            try:
+                self._is_initial_sync = (
+                    connection.execute("SELECT COUNT(*) FROM Email_Delivery").fetchone()[0] == 0
+                )
+            except sqlite3.Error:
+                self._is_initial_sync = False
             self.progress.emit("Local email database ready. Connecting to Outlook...")
             outlook = win32com.client.Dispatch("Outlook.Application")
             namespace = outlook.GetNamespace("MAPI")
@@ -1241,10 +1267,21 @@ class OutlookSyncWorker(QThread):
                             folder_path=folder_path,
                         )
                         known_dates = [date for date in (latest_received, latest_sent) if date]
-                        oldest_known_date = min(known_dates) if known_dates else ""
+                        newest_known_date = max(known_dates) if known_dates else ""
+                        # If this folder/account has no email in the database yet:
+                        #   - On first boot (empty DB), honor max_days_back so we
+                        #     import recent mail instead of starting with zero.
+                        #   - On a normal refresh, start from today so we only get
+                        #     brand-new mail for that folder.
+                        if not newest_known_date:
+                            if self._is_initial_sync and cutoff_date:
+                                newest_known_date = cutoff_date
+                            else:
+                                newest_known_date = datetime.now().strftime("%Y-%m-%d 00:00:00")
+
                         sync_from_date = max(
-                            date for date in (oldest_known_date, cutoff_date) if date
-                        ) if oldest_known_date or cutoff_date else ""
+                            date for date in (newest_known_date, cutoff_date) if date
+                        ) if newest_known_date or cutoff_date else ""
                     if sync_from_date:
                         logging.info(
                             "Incremental sync for %s / %s from %s",
@@ -1509,6 +1546,21 @@ class EmailSearchWorker(QThread):
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Email_Search'"
                 ).fetchone() is not None
 
+                # If FTS exists but is empty while the main table has data, rebuild it
+                # so short terms don't fall back to a full LIKE scan.
+                if has_fts:
+                    fts_row = connection.execute("SELECT COUNT(*) FROM Email_Search").fetchone()
+                    email_row = connection.execute("SELECT COUNT(*) FROM Email_Delivery").fetchone()
+                    fts_count = fts_row[0] if fts_row else 0
+                    email_count = email_row[0] if email_row else 0
+                    if email_count > 0 and fts_count == 0:
+                        logging.info("FTS table empty; rebuilding before search")
+                        connection.execute(
+                            "INSERT INTO Email_Search(Email_ID, Search_Text) "
+                            "SELECT Email_ID, Search_Text FROM Email_Delivery"
+                        )
+                        connection.commit()
+
                 conditions: list[str] = []
                 parameters: list[Any] = []
                 highlight_terms: list[str] = []
@@ -1528,7 +1580,7 @@ class EmailSearchWorker(QThread):
                             for token in recipient_tokens
                             for pattern in (f"%{token}%", f"%{token}%")
                         ]
-                        if has_fts and len(term) >= 3:
+                        if has_fts:
                             conditions.append(
                                 "(e.Email_ID IN (SELECT CAST(s.Email_ID AS INTEGER) "
                                 "FROM Email_Search s WHERE Email_Search MATCH ?) "
@@ -1591,26 +1643,38 @@ class EmailSearchWorker(QThread):
                 page_count = max(1, (total_count + self.page_size - 1) // self.page_size)
                 self.page = min(self.page, page_count - 1)
 
-                sql = f"""SELECT e.Email_ID, e.Entry_ID, e.Store_ID, e.Account_Email, e.Folder,
-                                  e.Subject, e.Sender, e.Sender_Email,
-                                  e.To_Recipients, e.Cc_Recipients,
-                                  e.Received_Date, e.Sent_Date, e.Body, e.Extra_Notes,
-                                  (SELECT GROUP_CONCAT(a.Filename || ' (' || a.Legibility || ')', ', ')
-                                     FROM Email_Attachment a
-                                WHERE a.Email_ID = e.Email_ID) AS Attachments
-                          FROM Email_Delivery e
-                          {where_clause}
-                         ORDER BY COALESCE(NULLIF(e.Received_Date, ''), e.Sent_Date) DESC,
-                                  e.Email_ID DESC
-                         LIMIT ? OFFSET ?"""
-
-                logging.debug("Search SQL: %s", sql)
-                logging.debug("Search params: %s", parameters)
-
-                rows = connection.execute(
-                    sql,
+                # Step 1: Get only the Email_IDs for this page. This avoids running
+                # the attachment subquery for every row in the table.
+                id_sql = f"""SELECT e.Email_ID
+                             FROM Email_Delivery e
+                             {where_clause}
+                             ORDER BY COALESCE(NULLIF(e.Received_Date, ''), e.Sent_Date) DESC,
+                                      e.Email_ID DESC
+                             LIMIT ? OFFSET ?"""
+                id_rows = connection.execute(
+                    id_sql,
                     [*parameters, self.page_size, self.page * self.page_size],
                 ).fetchall()
+                page_ids = [int(row[0]) for row in id_rows]
+
+                if not page_ids:
+                    rows = []
+                else:
+                    # Step 2: Fetch full details (including attachments) only for the
+                    # IDs on this page — at most `page_size` rows instead of every match.
+                    id_placeholders = ", ".join("?" for _ in page_ids)
+                    sql = f"""SELECT e.Email_ID, e.Entry_ID, e.Store_ID, e.Account_Email, e.Folder,
+                                      e.Subject, e.Sender, e.Sender_Email,
+                                      e.To_Recipients, e.Cc_Recipients,
+                                      e.Received_Date, e.Sent_Date, e.Body, e.Extra_Notes,
+                                      (SELECT GROUP_CONCAT(a.Filename || ' (' || a.Legibility || ')', ', ')
+                                         FROM Email_Attachment a
+                                        WHERE a.Email_ID = e.Email_ID) AS Attachments
+                              FROM Email_Delivery e
+                              WHERE e.Email_ID IN ({id_placeholders})
+                              ORDER BY COALESCE(NULLIF(e.Received_Date, ''), e.Sent_Date) DESC,
+                                       e.Email_ID DESC"""
+                    rows = connection.execute(sql, page_ids).fetchall()
                 results = [dict(row) for row in rows]
 
                 legibility_by_email_id = _fetch_attachment_legibility(
@@ -1668,7 +1732,7 @@ def _fetch_attachment_legibility(
 
 
 # ──────────────────────────────────────────────────────────────────────
-# UI COMPONENTS (Unchanged from your original)
+# UI COMPONENTS
 # ──────────────────────────────────────────────────────────────────────
 class LogsWindow(QDialog):
     closed = Signal()
@@ -2034,11 +2098,10 @@ class EmailSearchWindow(QMainWindow):
 
         self.full_scan_button = QPushButton("Full Scan")
         self.full_scan_button.setToolTip(
-            "Check every selected Outlook folder for messages missing from the database"
+            "Check every selected Outlook folder for messages missing from the database.\n"
+            "This is slow and will resend old mail to the importer. Use Refresh for new mail only."
         )
-        self.full_scan_button.clicked.connect(
-            lambda: self._sync_outlook(full_scan=True)
-        )
+        self.full_scan_button.clicked.connect(self._confirm_full_scan)
         title_bar.addWidget(self.full_scan_button)
 
         self.stop_sync_button = QPushButton("Stop Import")
@@ -2653,6 +2716,22 @@ class EmailSearchWindow(QMainWindow):
         worker.failed.connect(self._sync_failed)
         worker.start()
 
+    def _confirm_full_scan(self) -> None:
+        if self._sync_in_progress:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Confirm Full Scan",
+            "Are you sure you want to run a Full Scan?\n\n"
+            "This will check every selected Outlook folder from the beginning and can take "
+            "a long time if you have many emails.\n\n"
+            "Use Refresh to import only new messages.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._sync_outlook(full_scan=True)
+
     def _update_action_buttons(self) -> None:
         can_search = self._database_ready and not self._search_in_progress
         self.search_button.setEnabled(can_search)
@@ -2717,11 +2796,6 @@ class EmailSearchWindow(QMainWindow):
             new_count,
             updated_count,
         )
-        if self._has_searched:
-            if self._search_in_progress:
-                self._search_after_sync = True
-            else:
-                self._search(allow_all=True)
 
     def _sync_failed(self, error: str) -> None:
         self._sync_in_progress = False
@@ -2752,7 +2826,12 @@ class EmailSearchWindow(QMainWindow):
                 message = namespace.GetItemFromID(record["Entry_ID"], record["Store_ID"])
             except Exception:
                 message = namespace.GetItemFromID(record["Entry_ID"])
-            getattr(message, action_name)().Display()
+            action = getattr(message, action_name)
+            result = action()
+            # Reply / ReplyAll / Forward return a new MailItem that needs Display().
+            # Display() opens the item itself and returns None, so skip the second call.
+            if result is not None:
+                result.Display()
         finally:
             pythoncom.CoUninitialize()
 
