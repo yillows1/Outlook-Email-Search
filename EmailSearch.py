@@ -196,7 +196,7 @@ def get_database_path() -> Path:
 # ──────────────────────────────────────────────────────────────────────
 APP_DIR = get_app_dir()
 CONFIG_PATH = get_config_path()
-APP_VERSION = "0.3"
+APP_VERSION = "0.4"
 
 DEFAULT_CONFIG = """
 [ScanSettings]
@@ -703,6 +703,23 @@ def _get_latest_message_dates(
                  FROM Email_Delivery"""
         ).fetchone()
     return (row[0] or "", row[1] or "") if row else ("", "")
+
+
+def _get_global_latest_date(connection: sqlite3.Connection) -> str:
+    """Return the newest Received_Date or Sent_Date already stored, or ''."""
+    try:
+        row = connection.execute(
+            """SELECT MAX(d) FROM (
+                 SELECT NULLIF(Received_Date, '') AS d FROM Email_Delivery
+                 UNION ALL
+                 SELECT NULLIF(Sent_Date, '') FROM Email_Delivery
+             ) WHERE d IS NOT NULL AND d != ''"""
+        ).fetchone()
+        if row and row[0]:
+            return str(row[0])
+    except sqlite3.Error:
+        pass
+    return ""
 
 
 def _message_exists(connection: sqlite3.Connection, entry_id: str, store_id: str) -> bool:
@@ -1275,13 +1292,25 @@ class OutlookSyncWorker(QThread):
                         #     brand-new mail for that folder.
                         if not newest_known_date:
                             if self._is_initial_sync and cutoff_date:
+                                # Brand-new database: honor max_days_back on first boot.
                                 newest_known_date = cutoff_date
                             else:
-                                newest_known_date = datetime.now().strftime("%Y-%m-%d 00:00:00")
+                                # Existing database: start from the newest date we
+                                # already have, not from today at midnight.
+                                global_latest = _get_global_latest_date(connection)
+                                if global_latest:
+                                    newest_known_date = global_latest
+                                elif cutoff_date:
+                                    newest_known_date = cutoff_date
+                                else:
+                                    newest_known_date = datetime.now().strftime("%Y-%m-%d 00:00:00")
 
-                        sync_from_date = max(
-                            date for date in (newest_known_date, cutoff_date) if date
-                        ) if newest_known_date or cutoff_date else ""
+                        if newest_known_date:
+                            sync_from_date = newest_known_date
+                        elif cutoff_date:
+                            sync_from_date = cutoff_date
+                        else:
+                            sync_from_date = ""
                     if sync_from_date:
                         logging.info(
                             "Incremental sync for %s / %s from %s",
