@@ -196,7 +196,7 @@ def get_database_path() -> Path:
 # ──────────────────────────────────────────────────────────────────────
 APP_DIR = get_app_dir()
 CONFIG_PATH = get_config_path()
-APP_VERSION = "0.4"
+APP_VERSION = "0.5"
 
 DEFAULT_CONFIG = """
 [ScanSettings]
@@ -622,7 +622,7 @@ def _prepare_attachment(
     received_date: str = "",
     sent_date: str = "",
 ) -> tuple[bytes | None, str, str, int, str]:
-    if skip_extraction:
+    if skip_extraction: 
         return None, "", "Attachment extraction skipped (config)", 1, "Skipped"
 
     data, note = _read_outlook_attachment(attachment)
@@ -706,6 +706,23 @@ def _get_latest_message_dates(
 
 
 def _get_global_latest_date(connection: sqlite3.Connection) -> str:
+    """Return the newest Received_Date or Sent_Date already stored, or ''."""
+    try:
+        row = connection.execute(
+            """SELECT MAX(d) FROM (
+                 SELECT NULLIF(Received_Date, '') AS d FROM Email_Delivery
+                 UNION ALL
+                 SELECT NULLIF(Sent_Date, '') FROM Email_Delivery
+             ) WHERE d IS NOT NULL AND d != ''"""
+        ).fetchone()
+        if row and row[0]:
+            return str(row[0])
+    except sqlite3.Error:
+        pass
+    return ""
+
+
+def _message_exists(connection: sqlite3.Connection, entry_id: str, store_id: str) -> bool:
     """Return the newest Received_Date or Sent_Date already stored, or ''."""
     try:
         row = connection.execute(
@@ -954,7 +971,7 @@ def process_folder_task(args: tuple) -> tuple[str, int, int, list[str]]:
     Returns: (folder_path, new_count, updated_count, errors)
     """
     (folder_path, folder_entry_id, account_email, store_id,
-     sync_from_date, max_emails, skip_attachments, cancel_event, full_scan) = args
+     sync_from_date, sync_to_date, max_emails, skip_attachments, cancel_event, full_scan) = args
 
     if cancel_event.is_set():
         return folder_path, 0, 0, []
@@ -988,10 +1005,6 @@ def process_folder_task(args: tuple) -> tuple[str, int, int, list[str]]:
         total_items = items.Count
         logging.info("Processing folder '%s': %d items", folder_path, total_items)
         
-        batch_size = 100
-        email_batch = []
-        attachment_batch = []
-        fts_batch = []
         messages_examined = 0
         
         for i in range(1, total_items + 1):
@@ -1001,12 +1014,16 @@ def process_folder_task(args: tuple) -> tuple[str, int, int, list[str]]:
                 break
             
             try:
-                with _DB_WRITE_LOCK:
-                    message = items.Item(i)
-                    messages_examined += 1
-                    if getattr(message, "Class", None) != MAIL_ITEM_CLASS:
-                        continue
+                # Get the Outlook message OUTSIDE the database lock.
+                # COM calls are slow; holding _DB_WRITE_LOCK during them blocks
+                # every other thread from writing to SQLite and causes
+                # "database is locked" errors.
+                message = items.Item(i)
+                messages_examined += 1
+                if getattr(message, "Class", None) != MAIL_ITEM_CLASS:
+                    continue
 
+                with _DB_WRITE_LOCK:
                     entry_id = str(getattr(message, "EntryID", "") or "")
                     if not entry_id:
                         continue
@@ -1139,9 +1156,9 @@ def process_folder_task(args: tuple) -> tuple[str, int, int, list[str]]:
                     except sqlite3.OperationalError:
                         pass
 
-                    # Commit in batches
-                    if messages_examined % batch_size == 0:
-                        connection.commit()
+                    # Commit after every message so the SQLite write lock is held
+                    # for the shortest time possible.
+                    connection.commit()
 
             except Exception as e:
                 errors.append(f"Error processing message {i} in {folder_path}: {e}")
@@ -1179,9 +1196,12 @@ class OutlookSyncWorker(QThread):
     finished_sync = Signal(int, int, str, bool)
     failed = Signal(str)
 
-    def __init__(self, parent=None, full_scan: bool = False) -> None:
+    def __init__(self, parent=None, full_scan: bool = False,
+                 custom_start_date: str = "", custom_end_date: str = "") -> None:
         super().__init__(parent)
         self.full_scan = full_scan
+        self.custom_start_date = custom_start_date
+        self.custom_end_date = custom_end_date
         self.stop_event = threading.Event()
         self.finalizing_event = threading.Event()
         self._is_initial_sync = False
@@ -1274,7 +1294,19 @@ class OutlookSyncWorker(QThread):
                 # Prepare tasks for parallel processing
                 tasks = []
                 for folder, folder_path, acct_email, folder_entry_id in all_folders:
-                    if self.full_scan:
+                    sync_to_date = ""
+                    # Custom date range refresh: bypass incremental/high-water logic
+                    if self.custom_start_date:
+                        sync_from_date = self.custom_start_date
+                        sync_to_date = self.custom_end_date
+                        logging.info(
+                            "Custom range sync for %s / %s from %s to %s",
+                            acct_email,
+                            folder_path,
+                            sync_from_date,
+                            sync_to_date or "open-ended",
+                        )
+                    elif self.full_scan:
                         sync_from_date = ""
                     else:
                         latest_received, latest_sent = _get_latest_message_dates(
@@ -1304,13 +1336,13 @@ class OutlookSyncWorker(QThread):
                                     newest_known_date = cutoff_date
                                 else:
                                     newest_known_date = datetime.now().strftime("%Y-%m-%d 00:00:00")
-
-                        if newest_known_date:
-                            sync_from_date = newest_known_date
-                        elif cutoff_date:
+                        # On a normal Refresh, always rescan the last max_days_back
+                        # days so we don't miss mail that arrived after the newest
+                        # date already stored for a specific folder.
+                        if cutoff_date:
                             sync_from_date = cutoff_date
                         else:
-                            sync_from_date = ""
+                            sync_from_date = newest_known_date
                     if sync_from_date:
                         logging.info(
                             "Incremental sync for %s / %s from %s",
@@ -1323,6 +1355,7 @@ class OutlookSyncWorker(QThread):
                     tasks.append((
                         folder_path, folder_entry_id, acct_email, store_id,
                         sync_from_date,
+                        sync_to_date,
                         0 if self.full_scan else MAX_EMAILS_PER_SYNC,
                         SKIP_ATTACHMENT_EXTRACTION,
                         self.stop_event,
@@ -2125,6 +2158,14 @@ class EmailSearchWindow(QMainWindow):
         self.refresh_button.clicked.connect(self._sync_outlook)
         title_bar.addWidget(self.refresh_button)
 
+        self.refresh_range_button = QPushButton("Refresh Range...")
+        self.refresh_range_button.setToolTip(
+            "Re-import Outlook items within a specific date range.\n"
+            "Useful if you suspect emails from certain dates were missed."
+        )
+        self.refresh_range_button.clicked.connect(self._sync_outlook_date_range)
+        title_bar.addWidget(self.refresh_range_button)
+
         self.full_scan_button = QPushButton("Full Scan")
         self.full_scan_button.setToolTip(
             "Check every selected Outlook folder for messages missing from the database.\n"
@@ -2727,6 +2768,66 @@ class EmailSearchWindow(QMainWindow):
         self._update_action_buttons()
         self.status_label.setText("Search cancelled.")
 
+    def _sync_outlook_date_range(self) -> None:
+        if self._sync_in_progress:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Refresh by Date Range")
+        dialog.resize(400, 220)
+        layout = QVBoxLayout(dialog)
+
+        layout.addWidget(QLabel("From date:"))
+        from_date = QDateEdit(QDate.currentDate().addDays(-7))
+        from_date.setCalendarPopup(True)
+        from_date.setDisplayFormat("yyyy-MM-dd")
+        layout.addWidget(from_date)
+
+        layout.addWidget(QLabel("To date:"))
+        to_date = QDateEdit(QDate.currentDate())
+        to_date.setCalendarPopup(True)
+        to_date.setDisplayFormat("yyyy-MM-dd")
+        layout.addWidget(to_date)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        start = from_date.date().toString("yyyy-MM-dd")
+        end = to_date.date().toString("yyyy-MM-dd")
+        if start > end:
+            QMessageBox.warning(self, "Invalid range", "Start date must be on or before end date.")
+            return
+
+        self._sync_outlook_custom(start, end)
+
+    def _sync_outlook_custom(self, start_date: str, end_date: str) -> None:
+        if self._sync_in_progress:
+            return
+        self._sync_in_progress = True
+        self._stop_requested = False
+        self._sync_finalizing = False
+        self._active_full_scan = False
+        self._update_action_buttons()
+        self.status_label.setText(f"Refresh range: {start_date} to {end_date}...")
+        logging.info("Starting custom date-range refresh %s to %s", start_date, end_date)
+        worker = OutlookSyncWorker(
+            self,
+            full_scan=False,
+            custom_start_date=start_date,
+            custom_end_date=end_date,
+        )
+        self.sync_worker = worker
+        worker.progress.connect(self._sync_progress)
+        worker.finished_sync.connect(self._sync_finished)
+        worker.failed.connect(self._sync_failed)
+        worker.start()
+
     def _sync_outlook(self, full_scan: bool = False) -> None:
         if self._sync_in_progress:
             return
@@ -2769,6 +2870,9 @@ class EmailSearchWindow(QMainWindow):
             not self._sync_in_progress and not self._search_in_progress
         )
         self.full_scan_button.setEnabled(
+            not self._sync_in_progress and not self._search_in_progress
+        )
+        self.refresh_range_button.setEnabled(
             not self._sync_in_progress and not self._search_in_progress
         )
         self.stop_sync_button.setEnabled(
