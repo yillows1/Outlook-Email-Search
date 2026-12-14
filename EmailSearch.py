@@ -196,7 +196,7 @@ def get_database_path() -> Path:
 # ──────────────────────────────────────────────────────────────────────
 APP_DIR = get_app_dir()
 CONFIG_PATH = get_config_path()
-APP_VERSION = "0.5"
+APP_VERSION = "0.5.1"
 
 DEFAULT_CONFIG = """
 [ScanSettings]
@@ -762,7 +762,11 @@ def _outlook_date_filter(sync_from_date: str) -> str | None:
         return None
 
 
-def _get_filtered_items(folder: Any, sync_from_date: str):
+def _get_filtered_items(
+    folder: Any,
+    sync_from_date: str,
+    strict_date_filter: bool = False,
+):
     """Use Outlook's native Restrict for server-side date filtering."""
     items = folder.Items
 
@@ -788,6 +792,8 @@ def _get_filtered_items(folder: Any, sync_from_date: str):
     
     outlook_date = _outlook_date_filter(sync_from_date)
     if not outlook_date:
+        if strict_date_filter:
+            raise ValueError(f"Could not create a date filter for folder {folder.Name}")
         return items
     
     try:
@@ -797,7 +803,10 @@ def _get_filtered_items(folder: Any, sync_from_date: str):
         logging.debug("Restrict filter applied: %s -> %d items", filter_str, restricted.Count)
         return restricted
     except Exception as e:
-        logging.warning("Restrict failed on folder %s: %s. Falling back to full scan.", folder.Name, e)
+        logging.warning("Restrict failed on folder %s: %s", folder.Name, e)
+        if strict_date_filter:
+            raise RuntimeError(f"Date filtering failed for folder {folder.Name}") from e
+        logging.warning("Falling back to full scan for folder %s", folder.Name)
         try:
             items.Sort("[ReceivedTime]", True)
         except Exception:
@@ -971,7 +980,8 @@ def process_folder_task(args: tuple) -> tuple[str, int, int, list[str]]:
     Returns: (folder_path, new_count, updated_count, errors)
     """
     (folder_path, folder_entry_id, account_email, store_id,
-     sync_from_date, sync_to_date, max_emails, skip_attachments, cancel_event, full_scan) = args
+        sync_from_date, sync_to_date, max_emails, skip_attachments, cancel_event, full_scan,
+        database_path) = args
 
     if cancel_event.is_set():
         return folder_path, 0, 0, []
@@ -998,10 +1008,23 @@ def process_folder_task(args: tuple) -> tuple[str, int, int, list[str]]:
                 current = current.Folders[part]
             folder = current
         
-        connection = connect_database()
+        connection = connect_database(database_path)
         cur = connection.cursor()
+
+        if database_path is not None:
+            try:
+                default_item_type = folder.DefaultItemType
+            except Exception:
+                default_item_type = None
+            if default_item_type is not None and default_item_type != OL_MAIL_ITEM:
+                logging.info("Skipping non-mail folder '%s' in last-24-hours import", folder_path)
+                return folder_path, 0, 0, []
         
-        items = _get_filtered_items(folder, sync_from_date)
+        items = _get_filtered_items(
+            folder,
+            sync_from_date,
+            strict_date_filter=database_path is not None,
+        )
         total_items = items.Count
         logging.info("Processing folder '%s': %d items", folder_path, total_items)
         
@@ -1037,6 +1060,8 @@ def process_folder_task(args: tuple) -> tuple[str, int, int, list[str]]:
                     # Also check cutoff date
                     msg_received = _format_date(getattr(message, "ReceivedTime", ""))
                     if msg_received and sync_from_date and msg_received < sync_from_date:
+                        continue
+                    if msg_received and sync_to_date and msg_received > sync_to_date:
                         continue
 
                     if existing and not full_scan:
@@ -1197,11 +1222,13 @@ class OutlookSyncWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, parent=None, full_scan: bool = False,
-                 custom_start_date: str = "", custom_end_date: str = "") -> None:
+                 custom_start_date: str = "", custom_end_date: str = "",
+                 database_path: Path | None = None) -> None:
         super().__init__(parent)
         self.full_scan = full_scan
         self.custom_start_date = custom_start_date
         self.custom_end_date = custom_end_date
+        self.database_path = database_path
         self.stop_event = threading.Event()
         self.finalizing_event = threading.Event()
         self._is_initial_sync = False
@@ -1220,7 +1247,7 @@ class OutlookSyncWorker(QThread):
         
         try:
             self.progress.emit("Preparing local email database...")
-            connection = connect_database()
+            connection = connect_database(self.database_path)
             # Remember if this is the very first sync (empty database) so we can
             # honor max_days_back on boot instead of starting from today.
             try:
@@ -1229,6 +1256,14 @@ class OutlookSyncWorker(QThread):
                 )
             except sqlite3.Error:
                 self._is_initial_sync = False
+            if self.database_path is not None and self.custom_start_date:
+                connection.execute(
+                    """DELETE FROM Email_Delivery
+                         WHERE (Received_Date = '' OR Received_Date < ?)
+                           AND (Sent_Date = '' OR Sent_Date < ?)""",
+                    (self.custom_start_date, self.custom_start_date),
+                )
+                connection.commit()
             self.progress.emit("Local email database ready. Connecting to Outlook...")
             outlook = win32com.client.Dispatch("Outlook.Application")
             namespace = outlook.GetNamespace("MAPI")
@@ -1356,10 +1391,11 @@ class OutlookSyncWorker(QThread):
                         folder_path, folder_entry_id, acct_email, store_id,
                         sync_from_date,
                         sync_to_date,
-                        0 if self.full_scan else MAX_EMAILS_PER_SYNC,
+                        0 if self.full_scan or self.database_path is not None else MAX_EMAILS_PER_SYNC,
                         SKIP_ATTACHMENT_EXTRACTION,
                         self.stop_event,
                         self.full_scan,
+                        self.database_path,
                     ))
                 
                 # Process folders in parallel
@@ -1410,7 +1446,7 @@ class OutlookSyncWorker(QThread):
                           MIN(NULLIF(Sent_Date, '')), MAX(NULLIF(Sent_Date, ''))
                      FROM Email_Delivery"""
             ).fetchone()
-            database_path = get_database_path()
+            database_path = self.database_path or get_database_path()
             database_size = sum(
                 file_path.stat().st_size
                 for file_path in (
@@ -1427,6 +1463,8 @@ class OutlookSyncWorker(QThread):
                 f"Received {received_dates[0]} to {received_dates[1]} | "
                 f"Sent {sent_dates[0]} to {sent_dates[1]}"
             )
+            if self.database_path is not None:
+                summary += f" | Folder errors: {len(all_errors)}"
 
             logging.info(
                 "Database finalization took %.3f seconds (%.1f minutes).",
@@ -1863,6 +1901,7 @@ class MoreInfoDialog(QDialog):
         record: dict,
         parent=None,
         highlight_terms: list[str] | None = None,
+        database_path: Path | None = None,
     ):
         super().__init__(parent)
         self.record = record
@@ -1914,7 +1953,7 @@ class MoreInfoDialog(QDialog):
         email_id = record.get("Email_ID")
         if email_id:
             try:
-                conn = connect_database()
+                conn = connect_database(database_path)
                 att_rows = conn.execute("""
                     SELECT Filename, Content_Type, Extracted_Text, Extra_Notes, Readable, Legibility
                     FROM Email_Attachment WHERE Email_ID = ?
@@ -2064,6 +2103,118 @@ class SearchHighlightDelegate(QStyledItemDelegate):
         return QSize(base_size.width(), max(base_size.height(), int(document.size().height()) + 8))
 
 
+class RecentEmailsDialog(QDialog):
+    def __init__(self, database_path: Path, parent=None) -> None:
+        super().__init__(parent)
+        self.database_path = database_path
+        self.setWindowTitle("Last 24 Hours Database")
+        self.resize(1050, 620)
+
+        layout = QVBoxLayout(self)
+        self.status_label = QLabel(f"Database: {database_path}")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels([
+            "Received", "Sent", "From", "Subject", "Folder", "Account"
+        ])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.cellDoubleClicked.connect(self._open_email)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table, 1)
+
+        connection = connect_database(database_path)
+        try:
+            rows = connection.execute(
+                """SELECT Email_ID, Received_Date, Sent_Date, Sender, Sender_Email,
+                          Subject, Folder, Account_Email
+                     FROM Email_Delivery
+                    ORDER BY COALESCE(NULLIF(Received_Date, ''), NULLIF(Sent_Date, '')) DESC"""
+            ).fetchall()
+        finally:
+            connection.close()
+
+        self.status_label.setText(
+            f"{len(rows):,} email(s) in the separate last-24-hours database: {database_path}"
+        )
+        self.table.setRowCount(len(rows))
+        for row_index, row in enumerate(rows):
+            values = (
+                row["Received_Date"],
+                row["Sent_Date"],
+                f"{row['Sender']} <{row['Sender_Email']}>".strip(),
+                row["Subject"],
+                row["Folder"],
+                row["Account_Email"],
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value or ""))
+                item.setToolTip(str(value or ""))
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, row["Email_ID"])
+                self.table.setItem(row_index, column, item)
+
+    def _open_email(self, row: int, _column: int) -> None:
+        item = self.table.item(row, 0)
+        if item is None:
+            return
+        email_id = item.data(Qt.ItemDataRole.UserRole)
+        connection = connect_database(self.database_path)
+        try:
+            record = connection.execute(
+                "SELECT * FROM Email_Delivery WHERE Email_ID = ?", (email_id,)
+            ).fetchone()
+        finally:
+            connection.close()
+        if record is not None:
+            MoreInfoDialog(
+                dict(record), self, database_path=self.database_path
+            ).exec()
+
+class LatestEmailDialog(QDialog):
+    def __init__(
+        self,
+        subject: str,
+        sender: str,
+        sender_email: str,
+        received: str,
+        body_preview: str,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Latest Outlook Email")
+        self.resize(700, 500)
+
+        layout = QVBoxLayout(self)
+
+        info = QLabel(
+            f"<b>Subject:</b> {html.escape(subject or '(no subject)')}<br>"
+            f"<b>From:</b> {html.escape(sender or '(unknown)')}"
+            + (f" &lt;{html.escape(sender_email)}&gt;" if sender_email else "")
+            + f"<br><b>Received:</b> {html.escape(received or '(unknown)')}"
+        )
+        info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        layout.addWidget(QLabel("<b>Body Preview (first 1,000 chars):</b>"))
+        body_edit = QTextEdit()
+        body_edit.setReadOnly(True)
+        body_edit.setFontFamily("Consolas")
+        body_edit.setFontPointSize(9)
+        body_edit.setPlainText(body_preview or "(empty body)")
+        layout.addWidget(body_edit, 1)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        btns.accepted.connect(self.accept)
+        layout.addWidget(btns)
+
+
 class EmailSearchWindow(QMainWindow):
     def __init__(self, qt_handler: QtLogHandler) -> None:
         super().__init__()
@@ -2165,6 +2316,20 @@ class EmailSearchWindow(QMainWindow):
         )
         self.refresh_range_button.clicked.connect(self._sync_outlook_date_range)
         title_bar.addWidget(self.refresh_range_button)
+
+        self.recent_emails_button = QPushButton("Last 24 Hours")
+        self.recent_emails_button.setToolTip(
+            "Import mail from the last 24 hours into a separate database and open it."
+        )
+        self.recent_emails_button.clicked.connect(self._sync_last_24_hours)
+        title_bar.addWidget(self.recent_emails_button)
+        self.latest_email_button = QPushButton("Latest Email")
+        self.latest_email_button.setToolTip(
+            "Read the newest message from the default Outlook Inbox.\n"
+            "This does not touch the database; it only proves Outlook access works."
+        )
+        self.latest_email_button.clicked.connect(self._show_latest_email)
+        title_bar.addWidget(self.latest_email_button)
 
         self.full_scan_button = QPushButton("Full Scan")
         self.full_scan_button.setToolTip(
@@ -2846,6 +3011,106 @@ class EmailSearchWindow(QMainWindow):
         worker.failed.connect(self._sync_failed)
         worker.start()
 
+    def _sync_last_24_hours(self) -> None:
+        if self._sync_in_progress or self._search_in_progress:
+            return
+
+        window_end = datetime.now()
+        window_start = window_end - timedelta(hours=24)
+        database_path = get_app_dir() / "Recent_Email_Search.db"
+        self._sync_in_progress = True
+        self._stop_requested = False
+        self._sync_finalizing = False
+        self._active_full_scan = False
+        self._update_action_buttons()
+        self.status_label.setText("Last 24 hours: connecting to Outlook...")
+
+        worker = OutlookSyncWorker(
+            self,
+            custom_start_date=window_start.strftime("%Y-%m-%d %H:%M:%S"),
+            custom_end_date=window_end.strftime("%Y-%m-%d %H:%M:%S"),
+            database_path=database_path,
+        )
+        self.sync_worker = worker
+        worker.progress.connect(self._sync_progress)
+        worker.finished_sync.connect(
+            lambda new_count, updated_count, summary, stopped:
+                self._recent_sync_finished(
+                    database_path, new_count, updated_count, summary, stopped
+                )
+        )
+        worker.failed.connect(self._sync_failed)
+        worker.start()
+
+    def _recent_sync_finished(
+        self,
+        database_path: Path,
+        new_count: int,
+        updated_count: int,
+        summary: str,
+        stopped: bool,
+    ) -> None:
+        self._sync_in_progress = False
+        self._stop_requested = False
+        self._sync_finalizing = False
+        self.stop_sync_button.setText("Stop Import")
+        self._update_action_buttons()
+        result_label = "Last-24-hours import stopped" if stopped else "Last-24-hours import complete"
+        self.status_label.setText(
+            f"{result_label}. Added: {new_count}, repaired: {updated_count}. {summary}"
+        )
+        RecentEmailsDialog(database_path, self).exec()
+    def _show_latest_email(self) -> None:
+        if self._sync_in_progress:
+            QMessageBox.information(
+                self, "Busy", "An Outlook sync is running. Please wait for it to finish."
+            )
+            return
+
+        pythoncom.CoInitialize()
+        try:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+
+            outlook = win32com.client.Dispatch("Outlook.Application")
+            namespace = outlook.GetNamespace("MAPI")
+            inbox = namespace.GetDefaultFolder(6)  # 6 = olFolderInbox
+
+            items = inbox.Items
+            try:
+                items.Sort("[ReceivedTime]", True)
+            except Exception:
+                pass
+
+            if items.Count == 0:
+                QMessageBox.information(self, "Latest Email", "The Inbox contains no items.")
+                return
+
+            message = items.Item(1)
+            if getattr(message, "Class", None) != MAIL_ITEM_CLASS:
+                QMessageBox.information(
+                    self, "Latest Email", "The newest Inbox item is not an email message."
+                )
+                return
+
+            subject = str(getattr(message, "Subject", "") or "")
+            sender = str(getattr(message, "SenderName", "") or "")
+            sender_email = str(getattr(message, "SenderEmailAddress", "") or "")
+            received = _format_date(getattr(message, "ReceivedTime", ""))
+            body = str(getattr(message, "Body", "") or "")
+            preview = body[:1000] + ("..." if len(body) > 1000 else "")
+
+            dlg = LatestEmailDialog(subject, sender, sender_email, received, preview, self)
+            dlg.exec()
+
+        except Exception as error:
+            logging.exception("Failed to read latest Outlook email")
+            QMessageBox.critical(
+                self, "Outlook Error", f"Could not read the latest email:\n\n{error}"
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+            pythoncom.CoUninitialize()
+
     def _confirm_full_scan(self) -> None:
         if self._sync_in_progress:
             return
@@ -2873,6 +3138,9 @@ class EmailSearchWindow(QMainWindow):
             not self._sync_in_progress and not self._search_in_progress
         )
         self.refresh_range_button.setEnabled(
+            not self._sync_in_progress and not self._search_in_progress
+        )
+        self.recent_emails_button.setEnabled(
             not self._sync_in_progress and not self._search_in_progress
         )
         self.stop_sync_button.setEnabled(
