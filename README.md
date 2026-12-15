@@ -1,3 +1,1 @@
-Current Version:
-0.4
-Hopefully the fix will work so that it checks the database's latest email it has, and looks through outlook for that email to the present day
+Current goals: Figuring out the problem with the database not filling in when refreshing.  Currently stuck on December 1st for some odd reason
